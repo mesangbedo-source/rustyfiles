@@ -14,26 +14,26 @@ Published packages are attached to the latest GitHub Release:
 
 | Format | Package | Direct download |
 | --- | --- | --- |
-| Debian / Ubuntu / Mint | `rustyfiles_1.3.0.beta.1_amd64.deb` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.1-linux/rustyfiles_1.3.0.beta.1_amd64.deb> |
-| Fedora 45 | `rustyfiles-1.3.0.beta.1-1.fc45.x86_64.rpm` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.1-linux/rustyfiles-1.3.0.beta.1-1.fc45.x86_64.rpm> |
-| Portable | `rustyfiles-1.3.0-beta.1-x86_64.AppImage` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.1-linux/rustyfiles-1.3.0-beta.1-x86_64.AppImage> |
-| Checksums | `SHA256SUMS` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.1-linux/SHA256SUMS> |
+| Debian / Ubuntu / Mint | `rustyfiles_1.3.0.beta.2_amd64.deb` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.2-linux/rustyfiles_1.3.0.beta.2_amd64.deb> |
+| Fedora 45 | `rustyfiles-1.3.0.beta.2-1.fc45.x86_64.rpm` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.2-linux/rustyfiles-1.3.0.beta.2-1.fc45.x86_64.rpm> |
+| Portable | `rustyfiles-1.3.0-beta.2-x86_64.AppImage` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.2-linux/rustyfiles-1.3.0-beta.2-x86_64.AppImage> |
+| Checksums | `SHA256SUMS` | <https://github.com/mesangbedo-source/rustyfiles/releases/download/v1.3.0-beta.2-linux/SHA256SUMS> |
 
 GitHub normalizes `~` to `.` in uploaded asset filenames; the package metadata keeps the
-Debian/RPM pre-release ordering `1.3.0~beta.1`.
+Debian/RPM pre-release ordering `1.3.0~beta.2`.
 
 Quick install:
 
 ```bash
 # Debian / Ubuntu / Mint
-sudo dpkg -i rustyfiles_1.3.0.beta.1_amd64.deb
+sudo dpkg -i rustyfiles_1.3.0.beta.2_amd64.deb
 
 # Fedora
-sudo dnf install ./rustyfiles-1.3.0.beta.1-1.fc45.x86_64.rpm
+sudo dnf install ./rustyfiles-1.3.0.beta.2-1.fc45.x86_64.rpm
 
 # AppImage
-chmod +x rustyfiles-1.3.0-beta.1-x86_64.AppImage
-./rustyfiles-1.3.0-beta.1-x86_64.AppImage
+chmod +x rustyfiles-1.3.0-beta.2-x86_64.AppImage
+./rustyfiles-1.3.0-beta.2-x86_64.AppImage
 ```
 
 ## 1. Summary

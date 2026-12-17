@@ -844,26 +844,9 @@ pub mod diskusage {
     pub fn mft_volume(_root: &Path) -> Option<char> { None }
 }
 
-pub mod docs {
-    use std::path::Path;
-
-    pub mod binary {}
-
-    pub enum Doc {
-        Markdown(String),
-        Html(String),
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind { Docx, Xlsx, Pptx, Odf, Rtf, Html, Sqlite, Minidump, Prefetch }
-
-    pub type Tr<'a> = &'a dyn Fn(&'static str) -> String;
-
-    pub fn kind_of(_ext: &str, _head: &[u8]) -> Option<Kind> { None }
-    pub fn read(_path: &Path, _kind: Kind, _tr: Tr) -> anyhow::Result<Doc> {
-        anyhow::bail!("document preview not implemented on Linux yet")
-    }
-}
+/// Documents read into Markdown or HTML for the previewer: the same pure-Rust parsers as the
+/// Windows build (`src/platform/docs/`), no program needed for the file's own type.
+pub mod docs;
 
 pub mod drives {
     use std::path::{Path, PathBuf};
@@ -1533,8 +1516,10 @@ pub mod fileops {
     }
     /// (Windows only: there a name such as `nul` is a device's; here it is a file like any other)
     pub fn device_named(_p: &Path) -> bool { false }
-    pub fn rename(_path: &Path, _new_name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+        let to = path.with_file_name(new_name);
+        rename_no_replace(path, &to)?;
+        Ok(true)
     }
     pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::ffi::CString;
@@ -2797,29 +2782,167 @@ pub mod look {
     }
 
     pub mod pdf {
-        use std::path::Path;
+        //! PDF pages through Pdfium (Chrome's engine, BSD-licensed): the same renderer on every
+        //! machine, with no dependence on the desktop's thumbnailers (evince-thumbnailer is a
+        //! frequent silent failure). `libpdfium.so` is loaded at runtime, never linked: next to the
+        //! program first, then the user library folder, then the system's own search paths.
+
+        use std::path::{Path, PathBuf};
+        use std::sync::OnceLock;
+
+        use anyhow::anyhow;
+        use pdfium_render::prelude::Pdfium;
+        use pdfium_render::prelude::{PdfiumError, PdfiumInternalError};
+
         use crate::thumbs::Bgra;
 
+        /// Widest page we render (physical pixels); wider requests are capped.
         pub const MAX_WIDTH: u32 = 4096;
 
+        /// Why a PDF can't be shown.
         #[derive(Debug, PartialEq, Eq)]
-        pub enum PdfError { Password, Unreadable }
+        pub enum PdfError {
+            /// Protected with a password.
+            Password,
+            /// Not readable as a PDF (damaged, or not a PDF).
+            Unreadable,
+        }
+
         impl std::fmt::Display for PdfError {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("PDF password error")
+                f.write_str(match self {
+                    PdfError::Password => "the PDF is protected with a password",
+                    PdfError::Unreadable => "the file can't be read as a PDF",
+                })
             }
         }
+
         impl std::error::Error for PdfError {}
 
-        pub struct Pdf;
-        impl Pdf {
-            pub fn open(_path: &Path, _password: Option<&str>) -> anyhow::Result<Pdf> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+        /// Where a `libpdfium.so` of our own can be: next to the running program (a portable copy), then
+        /// the user's library folder (the deb's and AppImage's complement), before the system is asked.
+        fn library_candidates() -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                out.push(dir.join("libpdfium.so"));
             }
-            pub fn page_count(&self) -> u32 { 0 }
-            pub fn page_size(&self, _index: u32) -> anyhow::Result<(f32, f32)> { Ok((0.0, 0.0)) }
-            pub fn render(&self, _index: u32, _width: u32) -> anyhow::Result<Bgra> {
-                anyhow::bail!("PDF preview not implemented on Linux yet")
+            if let Some(home) = dirs::home_dir() {
+                out.push(home.join(".local/lib/rustyfiles/libpdfium.so"));
+            }
+            out
+        }
+
+        /// The one Pdfium of the process: the library bindings can be taken once only, so every preview
+        /// shares them (the crate serializes the calls internally).
+        fn pdfium() -> anyhow::Result<&'static Pdfium> {
+            static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
+            if let Some(p) = PDFIUM.get() {
+                return Ok(p);
+            }
+            let bindings = library_candidates()
+                .into_iter()
+                .filter(|p| p.is_file())
+                .find_map(|p| Pdfium::bind_to_library(p).ok())
+                .or_else(|| Pdfium::bind_to_system_library().ok())
+                .ok_or_else(|| anyhow!("libpdfium.so not found"))?;
+            Ok(PDFIUM.get_or_init(|| Pdfium::new(bindings)))
+        }
+
+        /// An open PDF.
+        pub struct Pdf {
+            doc: pdfium_render::prelude::PdfDocument<'static>,
+        }
+
+        impl Pdf {
+            pub fn open(path: &Path, password: Option<&str>) -> anyhow::Result<Pdf> {
+                match pdfium()?.load_pdf_from_file(path, password) {
+                    Ok(doc) => Ok(Pdf { doc }),
+                    Err(PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)) => Err(PdfError::Password.into()),
+                    Err(_) => Err(PdfError::Unreadable.into()),
+                }
+            }
+
+            pub fn page_count(&self) -> u32 {
+                self.doc.pages().len() as u32
+            }
+
+            /// Page size in DIPs (1/96 inch): Pdfium speaks points (1/72), Windows' engine DIPs, and the
+            /// viewers measure in DIPs.
+            pub fn page_size(&self, index: u32) -> anyhow::Result<(f32, f32)> {
+                let page = self.doc.pages().get(index as i32)?;
+                const PT_TO_DIP: f32 = 96.0 / 72.0;
+                Ok((page.width().value * PT_TO_DIP, page.height().value * PT_TO_DIP))
+            }
+
+            /// Renders page `index` (0-based) `width` pixels wide, on white (the renderer clears to
+            /// white first, as Windows' engine does).
+            pub fn render(&self, index: u32, width: u32) -> anyhow::Result<Bgra> {
+                let width = width.clamp(16, MAX_WIDTH);
+                let page = self.doc.pages().get(index as i32)?;
+                let (pw, ph) = (page.width().value, page.height().value);
+                let height = ((width as f32 * ph / pw.max(1.0)).round().max(1.0)) as u32;
+                let bitmap = page.render(width as i32, height as i32, None)?;
+                // `as_rgba_bytes` normalizes whatever the bitmap's pixel format is to RGBA; the viewers
+                // and the thumbnails expect BGRA (the order Windows' renderer gives), so R and B trade places
+                let mut data = bitmap.as_rgba_bytes();
+                for px in data.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+                Ok(Bgra { width, height, data })
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            /// A one-page PDF, 200 x 100 pt, with a filled rectangle (the Windows build's own test file).
+            fn tiny_pdf(path: &Path) {
+                let content = b"0 0 1 rg 20 20 160 60 re f";
+                let objs = [
+                    "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_string(),
+                    format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), std::str::from_utf8(content).unwrap()),
+                ];
+                let mut out = b"%PDF-1.4\n".to_vec();
+                let mut offsets = Vec::new();
+                for (i, o) in objs.iter().enumerate() {
+                    offsets.push(out.len());
+                    out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, o).as_bytes());
+                }
+                let xref = out.len();
+                out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+                for o in offsets {
+                    out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+                }
+                out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+                std::fs::write(path, out).unwrap();
+            }
+
+            #[test]
+            fn renders_a_page() {
+                let p = std::env::temp_dir().join(format!("rf-pdf-{}.pdf", std::process::id()));
+                tiny_pdf(&p);
+                let pdf = Pdf::open(&p, None).unwrap();
+                assert_eq!(pdf.page_count(), 1);
+                let (w, h) = pdf.page_size(0).unwrap();
+                // 200 x 100 pt = 266.7 x 133.3 DIP
+                assert!((w - 266.7).abs() < 1.0 && (h - 133.3).abs() < 1.0, "{w} x {h}");
+                let img = pdf.render(0, 400).unwrap();
+                assert_eq!((img.width, img.height), (400, 200));
+                // the middle is the blue rectangle (BGRA), a corner is white
+                let at = |x: u32, y: u32| &img.data[((y * img.width + x) * 4) as usize..][..3];
+                assert_eq!(at(200, 100), &[255, 0, 0]);
+                assert_eq!(at(2, 2), &[255, 255, 255]);
+                let _ = std::fs::remove_file(&p);
+                let bad = std::env::temp_dir().join(format!("rf-pdf-bad-{}.pdf", std::process::id()));
+                std::fs::write(&bad, b"%PDF-1.4 bozuk").unwrap();
+                let e = Pdf::open(&bad, None).err().unwrap();
+                assert_eq!(e.downcast_ref::<PdfError>(), Some(&PdfError::Unreadable));
+                let _ = std::fs::remove_file(&bad);
             }
         }
     }
@@ -3278,10 +3401,72 @@ pub mod shell {
     pub fn is_inalterm(_program: &str) -> bool { false }
     /// Whether the configured terminal is inalterm: nothing is configured on Linux.
     pub fn is_inalterm_selected() -> bool { false }
-    pub fn open(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open not implemented on Linux yet") }
-    pub fn open_with(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open_with not implemented on Linux yet") }
-    pub fn open_with_dialog(_owner: windows::Win32::Foundation::HWND, _path: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_with_dialog not implemented on Linux yet")
+    /// Files, folders and URLs open with the desktop's default handler through `xdg-open`, which every
+    /// desktop session has. The child is spawned detached and reaped on a thread of its own: the handler
+    /// may take seconds to come up, and nothing here may block the caller or leave a zombie behind.
+    pub fn open(path: &Path) -> anyhow::Result<()> {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(path.as_os_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("xdg-open: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    /// "Open with": there is no system chooser on Linux, so zenity (the desktop's own dialog tool,
+    /// the same one the file dialogs use) lists the type's handlers and every other application,
+    /// and the pick starts with the file. Without zenity the file simply opens the default way.
+    pub fn open_with(path: &Path) -> anyhow::Result<()> {
+        let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+        let registered = crate::openwith::handlers(&ext);
+        let mut names: Vec<String> = registered.iter().map(|a| a.name.clone()).collect();
+        for a in crate::openwith::all_apps() {
+            if !names.iter().any(|n| *n == a.name) {
+                names.push(a.name);
+            }
+        }
+        anyhow::ensure!(!names.is_empty(), "no applications found");
+        let file = path.to_string_lossy().into_owned();
+        // each row is the program's icon file (the image column) and its name; print-column pins the output to the name
+        let rows: Vec<(String, String)> = registered
+            .iter()
+            .chain(crate::openwith::all_apps().iter())
+            .filter_map(|a| names.iter().any(|n| *n == a.name).then(|| (crate::openwith::icon_file_of(&a.icon_location).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), a.name.clone())))
+            .fold(Vec::new(), |mut v, row| {
+                if !v.iter().any(|(_, n): &(String, String)| *n == row.1) {
+                    v.push(row);
+                }
+                v
+            });
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("zenity");
+            cmd.args(["--list", "--imagelist", "--print-column", "2", "--title", "Open with", "--text", &file, "--column", "", "--column", "Application", "--hide-header"])
+                .args(["--width", "400", "--height", "480"])
+                .args(rows.iter().flat_map(|(i, n)| [i.as_str(), n.as_str()]))
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let Ok(out) = cmd.output() else { return };
+            if !out.status.success() {
+                return;
+            }
+            let pick = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if pick.is_empty() {
+                return;
+            }
+            let items = [PathBuf::from(&file)];
+            if let Err(e) = crate::openwith::invoke_any(&pick, &items).or_else(|_| crate::openwith::invoke(&ext, &pick, &items)) {
+                log::warn!("open with {pick:?}: {e:#}");
+            }
+        });
+        Ok(())
+    }
+    /// (Linux has no owner window for a system chooser: the same dialog, unparented)
+    pub fn open_with_dialog(_owner: windows::Win32::Foundation::HWND, path: &Path) -> anyhow::Result<()> {
+        open_with(path)
     }
     pub fn open_run_dialog() -> bool { false }
     pub fn properties(_path: &Path) -> anyhow::Result<()> { Ok(()) }
@@ -3458,7 +3643,17 @@ pub mod single_instance {
     pub fn runs_elevated_elsewhere(_app: &str) -> bool { false }
     pub fn elevated_copy_runs() -> bool { false }
     pub fn notice(_title: &str, _text: &str) {}
-    pub fn wait_for_process(_pid: u32) -> bool { false }
+    /// (DirectLook's parent watch, `look::app::watch_parent`): on Windows a process handle is waited on;
+    /// here `/proc/<pid>` going away is the sign. A zombie still has the entry, which is right: the watch is
+    /// on the live file manager, and its zombies are reaped by the init in practice. Half a second of
+    /// polling costs nothing against a lifetime of days.
+    pub fn wait_for_process(pid: u32) -> bool {
+        let at = std::path::PathBuf::from(format!("/proc/{pid}"));
+        while at.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        true
+    }
 
     #[cfg(test)]
     mod tests {

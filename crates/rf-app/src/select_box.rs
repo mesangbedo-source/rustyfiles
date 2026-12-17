@@ -329,6 +329,18 @@ impl SelectView {
             }
             this.dismiss(cx);
         })];
+        // a pop-up that never got the foreground is never told it lost it: watch from outside too
+        // (the menus' `watch_orphan`, for this one window)
+        let popup = window.window_handle();
+        let weak = cx.entity().downgrade();
+        crate::fluent_menu::watch_orphaned(
+            popup,
+            move |cx| cx.try_global::<Host>().is_some_and(|h| h.open == Some(popup)),
+            move |cx| {
+                let _ = weak.update(cx, |this, cx| this.dismiss(cx));
+            },
+            cx,
+        );
         let search = search.then(|| {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ara")));
             subs.push(cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, _, cx| {

@@ -1259,6 +1259,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Ondalık (1 KB = 1000 bayt)", "Decimal (1 KB = 1000 bytes)"),
     ("Klasör boyutlarını hesapla", "Calculate folder sizes"),
     ("Boyutu hesapla", "Calculate size"),
+    ("Dosya bilgileri", "File details"),
+    ("Varsayılan uygulamayı ayarla…", "Set default application…"),
     ("Klasörlerde disk üzerindeki boyutu göster", "Show size on disk for folders"),
     ("Boyut sütunu klasörler için dosya boyutlarının toplamı yerine kümelere yuvarlanmış boyutu gösterir; sıralama da buna göre yapılır", "The Size column shows folders by the space they take on disk (rounded up to whole clusters) instead of the sum of their file sizes; sorting follows it"),
     ("Boyut sütununda klasörlerin toplam boyutu gösterilir", "The Size column shows the total size of folders"),

@@ -1,5 +1,5 @@
 %global debug_package %{nil}
-%{!?rfver:%global rfver 1.3.0~beta.1}
+%{!?rfver:%global rfver 1.3.0~beta.2}
 
 Name:           rustyfiles
 Version:        %{rfver}

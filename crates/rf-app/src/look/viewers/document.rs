@@ -6,6 +6,7 @@
 //! The file is read on a background thread; "Opening…" shows until it is ready.
 
 use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::look::viewer::{Prepared, Probe, Viewer};
@@ -27,7 +28,13 @@ struct DocView {
 impl Render for DocView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::Palette::for_window(window);
-        let page = div().id("dl-doc-scroll").size_full().overflow_y_scroll().bg(p.content_bg).text_color(p.text).px_8().py_6();
+        let page = div().id("dl-doc-scroll").size_full().overflow_y_scroll().bg(p.content_bg).text_color(p.text).px_8().py_6()
+            // the wheel stays on its own axis (see the table strips): Shift+wheel sideways input must not
+            // slide the page down, and a plain wheel must not be remapped into sideways motion by a table inside
+            .map(|mut d| {
+                d.style().restrict_scroll_to_axis = Some(true);
+                d
+            });
         match (&self.doc, &self.text) {
             (Some(Err(e)), _) => div().size_full().p_4().text_color(p.danger).child(crate::i18n::td(e)).into_any_element(),
             // (a document comes as Markdown: its right-to-left paragraphs are drawn by `rtl_markdown`, as a Markdown file's)

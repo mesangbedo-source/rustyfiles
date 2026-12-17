@@ -158,7 +158,7 @@ impl LookManager {
         };
         // (a name of its own on Linux: the compositor's rules can float the preview instead of tiling it beside the list, issue 2)
         #[cfg(target_os = "linux")]
-        let options = WindowOptions { app_id: Some("com.rustyfiles.directlook".into()), ..options };
+        let options = WindowOptions { app_id: Some("com.rustyfiles.directlook".into()), icon: crate::window_icon_image(), ..options };
         let show_in_taskbar = s.look_show_in_taskbar;
         match cx.open_window(options, move |window, cx| {
             let hwnd = window::hwnd_of(window);

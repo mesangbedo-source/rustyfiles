@@ -21,11 +21,11 @@ use crate::t;
 /// Pages kept rendered around the one in view.
 const KEEP: usize = 6;
 /// Page widths are rendered in steps of this many pixels (no re-render on every resize pixel).
-const WIDTH_STEP: f32 = 128.0;
+pub(crate) const WIDTH_STEP: f32 = 128.0;
 const GAP: f32 = 12.0;
 const PAD: f32 = 16.0;
 
-enum Out {
+pub(crate) enum Out {
     Page { page: u32, width: u32, img: Bgra },
     /// The real sizes of pages `from..` (until then they are assumed to be the first page's).
     Sizes { from: usize, sizes: Vec<(f32, f32)> },
@@ -35,7 +35,7 @@ enum Out {
 const SIZES_AT_ONCE: usize = 64;
 
 /// The picture the GPU draws, taking the rendered page over (no copy of its buffer).
-fn render_image(b: Bgra) -> Option<Arc<RenderImage>> {
+pub(crate) fn render_image(b: Bgra) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
@@ -48,16 +48,16 @@ pub struct PdfViewer {
 }
 
 /// A PDF opened by its worker: the page sizes (or why it can't be shown) and the worker's channels.
-struct Opened {
-    result: Result<Vec<(f32, f32)>, String>,
-    req: mpsc::Sender<(u32, u32)>,
-    out: futures::channel::mpsc::UnboundedReceiver<Out>,
+pub(crate) struct Opened {
+    pub result: Result<Vec<(f32, f32)>, String>,
+    pub req: mpsc::Sender<(u32, u32)>,
+    pub out: futures::channel::mpsc::UnboundedReceiver<Out>,
 }
 
 /// Starts the worker for `path` and waits up to `wait` for it to open the file and report the
 /// page count and the first page's size (the window takes its shape; the other pages' sizes
 /// follow while it is open), not for any rendering.
-fn open_pdf(path: PathBuf, wait: Duration) -> Opened {
+pub(crate) fn open_pdf(path: PathBuf, wait: Duration) -> Opened {
     let (opened_tx, opened_rx) = mpsc::channel::<Result<Vec<(f32, f32)>, String>>();
     let (req, req_rx) = mpsc::channel::<(u32, u32)>();
     let (out_tx, out) = futures::channel::mpsc::unbounded::<Out>();

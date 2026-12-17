@@ -352,6 +352,10 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
     let (_, px) = bucket(size);
     let made = if decodable(path) {
         open_oriented(path).ok().map(|i| fit(i, px))
+    } else if ext_of(path).is_some_and(|e| e == "pdf") {
+        // our own engine first: the system's PDF thumbnailer (evince) is a frequent silent failure,
+        // and pdfium renders exactly what the preview pane shows
+        pdf_thumbnail_rgba(path, px).or_else(|| run_thumbnailer(path, px)).map(|i| fit(i, px)).filter(|i| i.width() > 0)
     } else if has_system_thumbnailer(path) {
         run_thumbnailer(path, px).map(|i| fit(i, px)).filter(|i| i.width() > 0)
     } else {
@@ -363,8 +367,25 @@ fn thumbnail_in(root: &Path, path: &Path, size: u32) -> Option<Bgra> {
 
 /// Whether a file with this extension can get a thumbnail.
 pub fn has_provider(ext: &str) -> bool {
+    if ext == "pdf" {
+        return true;
+    }
     let p = Path::new("x").with_extension(ext);
     decodable(&p) || has_system_thumbnailer(&p)
+}
+
+/// A PDF's first page through our own engine (`look::pdf`), as RGBA for the cache pipeline.
+fn pdf_thumbnail_rgba(path: &Path, size: u32) -> Option<image::RgbaImage> {
+    let pdf = crate::look::pdf::Pdf::open(path, None).ok()?;
+    let (w, h) = pdf.page_size(0).ok()?;
+    let width = if h > w { (size as f32 * w / h.max(1.0)).round() as u32 } else { size };
+    let b = pdf.render(0, width.max(16)).ok()?;
+    let mut data = b.data;
+    // the engine's BGRA becomes the pipeline's RGBA
+    for px in data.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(b.width, b.height, data)
 }
 
 #[cfg(test)]

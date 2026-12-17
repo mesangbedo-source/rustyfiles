@@ -151,6 +151,23 @@ impl FlyoutView {
                 }
             });
         })];
+        // a flyout that never got the foreground is never told it lost it: watch from outside too
+        // (the menus' `watch_orphan`, for this one window)
+        let popup = window.window_handle();
+        crate::fluent_menu::watch_orphaned(
+            popup,
+            move |cx| host(cx).window == Some(popup),
+            move |cx| {
+                cx.defer(move |cx| {
+                    let h = host(cx);
+                    if h.key == key && h.window == Some(popup) {
+                        h.closed = Some((key, Instant::now()));
+                        close(cx);
+                    }
+                });
+            },
+            cx,
+        );
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));

@@ -4,7 +4,86 @@ pub use layout::{Islands, Rect, Widths};
 pub use model::{ClickAction, DockApp, DockItem, HiddenPlaces, IconSource, Launch, PinnedApp, Place};
 pub use system::{DockSystem, MonitorInfo, SystemEvent, primary_monitor};
 
-pub fn foreground_root() -> isize { 0 }
+/// The window in front, as the X server names it (`_NET_ACTIVE_WINDOW`), 0 when there is none
+/// or no X11 session answers (Wayland: the helpers below keep their stub answers).
+pub fn foreground_root() -> isize {
+    x11::active_window() as isize
+}
+
+/// Live X11 reads for the pop-up watch (`fluent_menu::watch_orphaned`): the pointer, its buttons
+/// and the window in front. GPUI's `PopUp` windows are `override_redirect`, so the window manager
+/// never focuses them and `observe_window_activation` never fires — the watch polls the server
+/// instead. Only an X11 session answers: GPUI picks Wayland first when `WAYLAND_DISPLAY` is set,
+/// so the same check keeps these helpers stubbed there (Wayland pop-ups are managed toplevels
+/// that do get focus events).
+mod x11 {
+    use std::sync::{Mutex, OnceLock};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    use x11rb::rust_connection::RustConnection;
+
+    /// The pointer buttons `panel::any_button_down` counts — X11's KeyButMask BUTTON1-3 (bits
+    /// 8-10 of the pointer mask: the same three the Windows check reads, left/middle/right; not
+    /// the wheel buttons 4-5 at bits 11-12).
+    pub const MAIN_BUTTONS: u16 = 0x0700;
+
+    struct Session {
+        conn: RustConnection,
+        root: u32,
+        active_atom: u32,
+        pid_atom: u32,
+    }
+
+    fn slot() -> Option<&'static Mutex<Option<Session>>> {
+        static SLOT: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
+        let set = |v: Option<std::ffi::OsString>| v.is_some_and(|v| !v.is_empty());
+        if set(std::env::var_os("WAYLAND_DISPLAY")) || !set(std::env::var_os("DISPLAY")) {
+            return None;
+        }
+        Some(SLOT.get_or_init(|| Mutex::new(open())))
+    }
+
+    fn open() -> Option<Session> {
+        let (conn, screen) = RustConnection::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
+        let active_atom = atom(b"_NET_ACTIVE_WINDOW")?;
+        let pid_atom = atom(b"_NET_WM_PID")?;
+        Some(Session { conn, root, active_atom, pid_atom })
+    }
+
+    fn with<R>(read: impl FnOnce(&Session) -> Option<R>) -> Option<R> {
+        let session = slot()?.lock().ok()?;
+        session.as_ref().and_then(read)
+    }
+
+    /// One 32-bit property value (`_NET_ACTIVE_WINDOW`, `_NET_WM_PID`), 0 bytes means none.
+    fn cardial(session: &Session, window: u32, property: u32, kind: AtomEnum) -> Option<u32> {
+        let r = session.conn.get_property(false, window, property, kind, 0, 1).ok()?.reply().ok()?;
+        if r.format != 32 {
+            return None;
+        }
+        Some(u32::from_ne_bytes(r.value.get(..4)?.try_into().ok()?))
+    }
+
+    /// The pointer in root coordinates (device px) and its buttons' state mask.
+    pub fn pointer() -> Option<(i32, i32, u16)> {
+        with(|s| {
+            let qp = s.conn.query_pointer(s.root).ok()?.reply().ok()?;
+            Some((i32::from(qp.root_x), i32::from(qp.root_y), u16::from(qp.mask)))
+        })
+    }
+
+    /// The `_NET_ACTIVE_WINDOW` toplevel's XID.
+    pub fn active_window() -> u32 {
+        with(|s| cardial(s, s.root, s.active_atom, AtomEnum::WINDOW)).unwrap_or(0)
+    }
+
+    /// The `_NET_WM_PID` a window carries, when it does.
+    pub fn window_pid(window: u32) -> Option<u32> {
+        with(|s| cardial(s, window, s.pid_atom, AtomEnum::CARDINAL))
+    }
+}
 
 pub mod spring {
     use std::f32::consts::TAU;
@@ -1733,12 +1812,19 @@ pub mod panel {
         if opening { Frame { opacity: e, drop_px: RISE_PX * (1.0 - e), done: false } } else { Frame { opacity: 1.0 - e, drop_px: RISE_PX * e, done: false } }
     }
 
-    pub fn any_button_down() -> bool {
-        false
+    /// The pointer, device px, screen coordinates (the Windows `GetCursorPos` reading).
+    pub fn cursor() -> Option<(i32, i32)> {
+        super::x11::pointer().map(|(x, y, _)| (x, y))
     }
 
-    pub fn cursor() -> Option<(i32, i32)> {
-        None
+    /// Whether any of the three main mouse buttons is down (the Windows `GetAsyncKeyState` check).
+    pub fn any_button_down() -> bool {
+        super::x11::pointer().is_some_and(|(_, _, mask)| mask & super::x11::MAIN_BUTTONS != 0)
+    }
+
+    /// The `_NET_WM_PID` of the window `hwnd` names (its XID on X11), when it carries one.
+    pub fn window_pid(hwnd: isize) -> Option<u32> {
+        u32::try_from(hwnd).ok().and_then(super::x11::window_pid)
     }
 
     pub fn exists(_hwnd: isize) -> bool {
@@ -9181,3 +9267,4 @@ pub mod tray_strip {
         false
     }
 }
+

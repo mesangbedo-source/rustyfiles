@@ -534,9 +534,15 @@ fn screen_rect(w: AnyWindowHandle, cx: &mut App) -> Option<rf_win::dock::layout:
     Some(rf_win::dock::layout::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
 }
 
+/// The screen rectangle of a window of ours (device px); `None` when it is gone. Off Windows the
+/// window's own bounds say it: GPUI's global space is the same one `panel::cursor` reads.
 #[cfg(not(windows))]
-fn screen_rect(_w: AnyWindowHandle, _cx: &mut App) -> Option<rf_win::dock::layout::Rect> {
-    None
+fn screen_rect(w: AnyWindowHandle, cx: &mut App) -> Option<rf_win::dock::layout::Rect> {
+    w.update(cx, |_, window, _| {
+        let b = window.bounds().to_device_pixels(window.scale_factor());
+        rf_win::dock::layout::Rect::from_xywh(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0)
+    })
+    .ok()
 }
 
 /// Whether the window in front belongs to this process.
@@ -602,9 +608,12 @@ pub(crate) fn observe_lost<T: 'static>(window: &mut Window, cx: &mut Context<T>,
     })
 }
 
+/// Off Windows the window in front is ours when its `_NET_WM_PID` (X11) is this process's; 0 in
+/// front is the moment between two windows — not another program's, as on Windows.
 #[cfg(not(windows))]
 fn front_is_ours() -> bool {
-    true
+    let fg = rf_win::dock::foreground_root();
+    fg == 0 || rf_win::dock::panel::window_pid(fg).is_some_and(|pid| pid == std::process::id())
 }
 
 /// Watches an open pop-up menu from outside and puts it away when the usual way cannot (`geo::menu_orphaned`: a menu whose window
@@ -637,6 +646,54 @@ fn watch_orphan(view: Entity<MenuView>, cx: &mut App) {
                 if geo::menu_orphaned(outside, front_is_ours(), opened.elapsed().as_millis() as u64) && !capture_in_front() {
                     log::info!("menu: put away by its watch (it was not the window in front)");
                     let _ = h.main.update(cx, |_, window, cx| close_inner(false, window, cx));
+                    return false;
+                }
+                true
+            });
+            if !go_on {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// `observe_lost`'s partner for a pop-up window of ours that goes when clicked outside or when another
+/// program's window is in front — for the case the usual way cannot see: a window that never got the
+/// foreground is never told that it lost it, so it would stay on the screen, topmost, over every
+/// program (`geo::menu_orphaned`, the rule the menus' [`watch_orphan`] uses). `window` is the pop-up's
+/// own window (one window: a press inside it is never "outside"); `still_open` says it is still the
+/// pop-up to watch, `dismiss` puts it away. A look every [`ORPHAN_LOOK`]; nothing runs once
+/// `still_open` is false.
+pub(crate) fn watch_orphaned(window: AnyWindowHandle, still_open: impl Fn(&mut App) -> bool + 'static, dismiss: impl Fn(&mut App) + 'static, cx: &mut App) {
+    use rf_win::dock::panel as geo;
+    let opened = Instant::now();
+    cx.spawn(async move |cx| {
+        let mut was_down = geo::any_button_down();
+        loop {
+            cx.background_executor().timer(ORPHAN_LOOK).await;
+            let go_on = cx.update(|cx| {
+                if !still_open(cx) {
+                    return false;
+                }
+                // (a screenshot or a snip is being made: the overlay is in front and the user drags over it)
+                if crate::snip::active(cx) {
+                    was_down = geo::any_button_down();
+                    return true;
+                }
+                let down = geo::any_button_down();
+                let pressed = down && !std::mem::replace(&mut was_down, down);
+                was_down = down;
+                // a press outside the window's own rectangle is a click elsewhere, wherever it lands
+                let c = geo::cursor();
+                let r = screen_rect(window, cx);
+                let outside = pressed && c.zip(r).is_some_and(|(c, r)| !r.contains(c.0, c.1));
+                let ours = front_is_ours();
+                let open_ms = opened.elapsed().as_millis() as u64;
+                log::debug!("orphan-watch: pressed={pressed} cursor={c:?} rect={r:?} outside={outside} ours={ours} open_ms={open_ms}");
+                if geo::menu_orphaned(outside, ours, open_ms) && !capture_in_front() {
+                    log::info!("popup: put away by its watch (a click landed outside it, or it was never the window in front)");
+                    dismiss(cx);
                     return false;
                 }
                 true
@@ -1796,6 +1853,7 @@ fn row_content(
     original_icons: bool,
     cx: &mut App,
 ) -> AnyElement {
+    let big_image = matches!(icon, MenuIcon::Image(_));
     let icon_el: AnyElement = match icon {
         MenuIcon::None => div().into_any_element(),
         MenuIcon::Lucide(l) => {
@@ -1805,7 +1863,9 @@ fn row_content(
         MenuIcon::Tinted(l, c) => lucide_menu_icon(l, explorer_context, original_icons, Some(c)),
         MenuIcon::Image(img) => div()
             .when(!enabled, |d| d.opacity(0.45))
-            .child(gpui_kit::img(img).size(icon_size()))
+            // a program's own icon at the size the "Open with" menu of the desktop draws it: at 16 px a coloured
+            // logo is a smudge its owner cannot tell from the next program's
+            .child(gpui_kit::img(img).size(px(sized(24.))))
             .into_any_element(),
         MenuIcon::Mask(mask) => {
             let color = if enabled { p.text } else { p.text_tertiary };
@@ -1833,7 +1893,15 @@ fn row_content(
                 .then(|| Icon::new(L::Check).size(px(14.)).text_color(if enabled { p.text } else { p.text_tertiary }).into_any_element());
             d.child(div().w(px(liquid::TICK_COL)).ml(px(-6.)).flex_shrink_0().flex().items_center().justify_center().children(lead_side.flatten().or(ticked)))
         })
-        .child(div().w(icon_size()).flex_shrink_0().flex().items_center().justify_center().child(icon_el))
+        .child(
+            div()
+                .w(if big_image { px(sized(24.)) } else { icon_size() })
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_el),
+        )
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
         .children(end_side.map(|b| div().flex_shrink_0().flex().items_center().justify_center().child(b)))
         .children(hint.map(|h| div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(h)))

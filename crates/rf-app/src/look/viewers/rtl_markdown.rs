@@ -320,6 +320,14 @@ pub(crate) fn block_of_in(node: &md::Node, source_before: &str, rtl_text: bool) 
     if let Some(block) = block_of(node, source_before) {
         return Some(block);
     }
+    // a table is ours in every text, left-to-right ones included: the grid (frame, header row, dividers between
+    // cells) reads the tables a Word or Excel document extracts to far better than the toolkit's bare columns,
+    // and a drag across a table's edge is nothing a plain paragraph's selection misses
+    if let md::Node::Table(t) = node {
+        if !has_media(&t.children) {
+            return Some(Block::Table(table_of(t)));
+        }
+    }
     if !rtl_text {
         return None;
     }
@@ -421,6 +429,26 @@ pub(crate) fn plain_text(text: &SharedString, window: &Window, cx: &App) -> AnyE
         .into_any_element()
 }
 
+/// Shift+wheel sideways motion for a sheet that scrolls only horizontally. This platform's wheel
+/// reports only vertical deltas (the shift modifier rides along but nothing swaps the axis), so
+/// the sheet turns the shifted wheel into sideways motion itself and keeps the page from sliding
+/// at the same time. A plain wheel, a horizontal tilt wheel and touchpad gestures pass through.
+pub(crate) fn shift_wheel_sideways(handle: ScrollHandle) -> impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static {
+    move |event: &ScrollEvent, window, cx| {
+        let delta = event.delta.pixel_delta(window.line_height());
+        if !event.modifiers.shift || delta.y.is_zero() {
+            return;
+        }
+        let max = handle.max_offset().x;
+        let next = (handle.offset().x + delta.y).clamp(-max, px(0.));
+        if next != handle.offset().x {
+            handle.set_offset(point(next, handle.offset().y));
+            window.refresh();
+        }
+        cx.stop_propagation();
+    }
+}
+
 /// `up`: the gap above the block that is ours to take a selection's end (see [`RtlText::reach`]); `inside`: the direction of the
 /// list the block stands in, if it does (its paragraphs stand at the list's side).
 fn render_block(block: &Block, colors: Colors, up: Pixels, inside: Option<bool>, window: &mut Window, cx: &App) -> AnyElement {
@@ -490,19 +518,43 @@ fn render_block(block: &Block, colors: Colors, up: Pixels, inside: Option<bool>,
                 .into_any_element()
         }
         Block::Table(rows) => {
-            // as the toolkit draws a table (its frame, header row, cell padding and smaller text), with the columns from the right.
-            // A column's width follows its longest text, as the toolkit measures them; a long text wraps in its cell.
+            // a table drawn as a spreadsheet's grid: every column as wide as its longest cell asks (within bounds),
+            // never squeezed narrower — the table that is wider than the pane scrolls sideways inside its own strip,
+            // the way a sheet does. (The columns used to share the pane's width between them: an eight-column
+            // Arabic table came out a finger wide per column and every word wrapped one letter under another.)
             let tokens = &base::Theme::global(cx).tokens.colors;
-            let (border, head, surface) = (tokens.border, tokens.accent, tokens.surface);
+            // the lines and fills derive from the surface's own foreground at low alphas: the theme's border
+            // token is tuned for window chrome and is next to invisible inside a dark pane, while the cells of
+            // a spreadsheet table are exactly what the eye looks for
+            let ink = tokens.surface_foreground;
+            let (border, head, surface) = (ink.opacity(0.16), ink.opacity(0.11), tokens.surface);
+            let zebra = ink.opacity(0.045);
             let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-            let weight: Vec<f32> = (0..columns)
-                .map(|c| rows.iter().filter_map(|r| r.get(c)).map(|cell| cell.text.chars().count().min(60)).max().unwrap_or(0) as f32 + 4.)
+            let widths: Vec<f32> = (0..columns)
+                .map(|c| {
+                    let chars = rows.iter().filter_map(|r| r.get(c)).map(|cell| cell.text.chars().count()).max().unwrap_or(1).max(2);
+                    // (a character of this size is about seven and a half pixels wide, Arabic letters alike; past
+                    // forty characters the cell's text wraps instead of widening the sheet without end)
+                    ((chars.min(40) as f32) * 7.5 + 22.).clamp(76., 330.)
+                })
                 .collect();
-            let (pad_x, pad_y) = (rems(0.75).to_pixels(window.rem_size()), px(7.));
+            let total: f32 = widths.iter().sum::<f32>() + 2.;
+            let (pad_x, pad_y) = (px(10.), px(7.));
             let count = rows.len();
             let rtl = table_is_rtl(rows);
-            div()
-                .w_full()
+            let numeric = |cell: &Rich| {
+                let t = cell.text.trim();
+                !t.is_empty()
+                    && t.chars()
+                        .all(|c| c.is_ascii_digit() || ('\u{0660}'..='\u{0669}').contains(&c) || matches!(c, '.' | ',' | '-' | '+' | '%' | ' ' | '$' | '€' | '£' | '\u{066c}'))
+                    && t.chars().any(|c| c.is_ascii_digit() || ('\u{0660}'..='\u{0669}').contains(&c))
+            };
+            let table = div()
+                .flex()
+                .flex_col()
+                .w(px(total))
+                .min_w_full()
+                .flex_shrink_0()
                 .text_size(body * (14. / 15.))
                 .bg(surface)
                 .border_1()
@@ -516,22 +568,81 @@ fn render_block(block: &Block, colors: Colors, up: Pixels, inside: Option<bool>,
                         .when(rtl, |d| d.flex_row_reverse())
                         .when(r + 1 < count, |d| d.border_b_1())
                         .border_color(border)
-                        .when(r == 0, |d| d.bg(head))
+                        .when(r == 0, |d| d.bg(head).font_weight(FontWeight::SEMIBOLD))
+                        // (zebra stripes under the body rows, as a spreadsheet's banded rows: a long row is followed across its cells)
+                        .when(r > 0 && r % 2 == 0, |d| d.bg(zebra))
                         .children((0..columns).map(|c| {
                             let cell = row.get(c).cloned().unwrap_or_default();
+                            let num = numeric(&cell);
                             div()
-                                .flex_basis(px(0.))
-                                .flex_grow(weight[c])
-                                .min_w_0()
+                                .w(px(widths[c]))
+                                .flex_shrink_0()
                                 .px(pad_x)
                                 .py(pad_y)
                                 // (a divider on the side the next column stands)
                                 .when(c + 1 < columns && rtl, |d| d.border_l_1())
                                 .when(c + 1 < columns && !rtl, |d| d.border_r_1())
                                 .border_color(border)
-                                .child(RtlText::new(cell, colors).right(rtl).reach(pad_y, pad_y).sides(pad_x))
+                                .when(num, |d| {
+                                    // a number is set at the edge the reading ends at, as every spreadsheet sets it,
+                                    // and a number needs no shaping of its own
+                                    let d = d.flex().whitespace_nowrap();
+                                    if rtl { d.justify_start() } else { d.justify_end() }
+                                })
+                                .map(|d| {
+                                    if num {
+                                        d.child(cell.text.clone()).into_any_element()
+                                    } else {
+                                        d.child(RtlText::new(cell, colors).right(rtl).reach(pad_y, pad_y).sides(pad_x)).into_any_element()
+                                    }
+                                })
                         }))
-                }))
+                }));
+            // a scrollbar strip under the sheet, draggable sideways: without it nothing on screen told a wide
+            // table apart from a narrow one, and the wheel was the only way sideways. The handle is kept per
+            // table across frames in the element state (the same store the toolkit keeps the scroll offset in),
+            // so the strip and the sheet move together. For a right-to-left sheet the first frame jumps to the
+            // far end, where its first column stands.
+            let table_id = ElementId::NamedInteger("mdtable".into(), rows.as_ptr() as usize as u64);
+            let handle = window.with_global_id(table_id.clone(), |global_id, window| {
+                window.with_element_state(global_id, |state: Option<(ScrollHandle, bool)>, _window| {
+                    let (handle, mut jumped) = state.unwrap_or_default();
+                    if rtl && !jumped && handle.max_offset().x > px(0.) {
+                        handle.set_offset(point(-handle.max_offset().x, px(0.)));
+                        jumped = true;
+                    }
+                    (handle.clone(), (handle, jumped))
+                })
+            });
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .pb(below)
+                .child(
+                    div()
+                        .id(table_id)
+                        .w_full()
+                        .track_scroll(&handle)
+                        .overflow_x_scroll()
+                        // the wheel stays on its own axis: a plain wheel keeps scrolling the page past the
+                        // table, Shift+wheel scrolls the sheet sideways (the toolkit's cross-axis remap
+                        // would hijack a vertical wheel into sideways motion and the sheet would slide diagonally)
+                        .map(|mut d| {
+                            d.style().restrict_scroll_to_axis = Some(true);
+                            d
+                        })
+                        // this platform's wheel never swaps the axis for shift, so the sheet does it itself
+                        .on_scroll(shift_wheel_sideways(handle.clone()))
+                        .child(table),
+                )
+                .child(
+                    div()
+                        .id(ElementId::NamedInteger("mdtable-bar".into(), rows.as_ptr() as usize as u64))
+                        .w_full()
+                        .h(base::Scrollbar::width())
+                        .child(base::Scrollbar::horizontal(&handle).mode(base::ScrollbarMode::Always)),
+                )
                 .into_any_element()
         }
         Block::Code { text, lang } => {

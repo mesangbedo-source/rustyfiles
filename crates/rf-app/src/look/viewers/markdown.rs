@@ -2,6 +2,7 @@
 //! viewer would show. Very large files: the first 2 MB.
 
 use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::look::viewer::{Prepared, Probe, Viewer};
@@ -349,6 +350,12 @@ impl Viewer for MarkdownViewer {
                 .text_color(p.text)
                 .px_8()
                 .py_6()
+                // the wheel stays on its own axis (see the table strips): Shift+wheel sideways input must not
+                // slide the page down, and a plain wheel must not be remapped into sideways motion by a table inside
+                .map(|mut d| {
+                    d.style().restrict_scroll_to_axis = Some(true);
+                    d
+                })
                 // (right-to-left paragraphs, headings and lists are drawn by `rtl_markdown`: the toolkit lays them out left to right)
                 .child(TextView::new(t).selectable(true).markdown_extensions(super::rtl_markdown::extensions()).on_link_click(|url, ev, window, cx| {
                     if super::rtl_markdown::click_opens(ev) {

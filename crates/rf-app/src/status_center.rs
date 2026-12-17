@@ -2868,6 +2868,27 @@ impl ScView {
                 });
             }),
         ];
+        // a flyout that never got the foreground is never told it lost it: watch from outside too
+        // (the menus' `watch_orphan`, for this one window)
+        let popup = window.window_handle();
+        let ops_watch = ops.clone();
+        crate::fluent_menu::watch_orphaned(
+            popup,
+            move |cx| cx.try_global::<ScPopup>().is_some_and(|g| g.0 == Some(popup)),
+            move |cx| {
+                let ops_watch = ops_watch.clone();
+                cx.defer(move |cx| {
+                    ops_watch.update(cx, |o, cx| {
+                        if o.open {
+                            o.open = false;
+                            o.auto_closed = Some(Instant::now());
+                            cx.notify();
+                        }
+                    })
+                });
+            },
+            cx,
+        );
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let glass = liquid.then(|| crate::glass_watch::PopupGlass::start_panel(crate::look::window::hwnd_of(window), dark));

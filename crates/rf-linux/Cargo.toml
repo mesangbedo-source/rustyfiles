@@ -24,4 +24,12 @@ serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 crossbeam-channel.workspace = true
+# drag-and-drop out of the window (dnd): talking to the X server as an XDND source on the drag's own thread
+x11rb = "0.13.2"
+# document previews (docs/): OOXML and ODF are zip containers, their parts XML; RTF's legacy bytes are encoding_rs's work
+zip.workspace = true
+roxmltree = "0.20"
+encoding_rs = "0.8"
+# PDF pages for the preview and the thumbnails (look::pdf): Chrome's engine, loaded from libpdfium.so at runtime
+pdfium-render = "0.9.7"
 windows = { package = "rf-linux-shims-windows", path = "../rf-linux-shims/windows" }

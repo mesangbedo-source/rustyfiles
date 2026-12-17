@@ -543,6 +543,20 @@ pub(crate) fn activate_main_services(cx: &mut App) {
     cx.background_spawn(async { crate::admin_helper::check_version() }).detach();
 }
 
+/// The window's own icon (X11's `_NET_WM_ICON`, what the dock and the window switcher draw for this
+/// window), decoded once from the embedded PNG. Sized down to 64 px: the property is one X11 request,
+/// whose length is capped near 256 KiB — the 256 px source is a dozen bytes over that and the write
+/// silently lands empty.
+pub(crate) fn window_icon_image() -> Option<std::sync::Arc<image::RgbaImage>> {
+    static ICON: std::sync::OnceLock<Option<std::sync::Arc<image::RgbaImage>>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let img = image::load_from_memory(include_bytes!("../assets/rustyfiles.png")).ok()?;
+        let img = img.resize_exact(64, 64, image::imageops::FilterType::Lanczos3).into_rgba8();
+        Some(std::sync::Arc::new(img))
+    })
+    .clone()
+}
+
 fn open_main_window_handle(
     start: workspace::WindowStart,
     ipc: Option<futures::channel::mpsc::UnboundedReceiver<String>>,
@@ -562,6 +576,10 @@ fn open_main_window_handle(
         display_id,
         window_min_size: Some(size(px(720.), px(420.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
+        // the desktop's dock/panel matches this against the `.desktop` file's StartupWMClass
+        // (com.rustyfiles.linux) to show the app's own icon and name instead of a generic window
+        app_id: Some("com.rustyfiles.linux".into()),
+        icon: window_icon_image(),
         ..TitleBar::window_options()
     };
     match gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {

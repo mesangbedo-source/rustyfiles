@@ -3252,6 +3252,34 @@ pub fn apply_component_theme(cx: &mut App) {
         Theme::update(cx, |t| t.font_family = "Segoe UI".into());
     } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
         Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
+    } else {
+        // A family the machine does not have is resolved through gpui's fallback stack, where every weight collapses
+        // onto the regular face: bold text silently renders plain, and the failed lookup is re-paid on every text
+        // run. On Linux `.SystemUIFont` maps to IBM Plex Sans, which desktops do not ship; gpui-component's probe
+        // then names whatever the fallback stack hit first — on Ubuntu that is the Ubuntu family, which ships
+        // variable-only on current desktops, and a variable font registers a single face at its default weight in
+        // fontdb, so the weight matcher has nothing bolder to pick and bold is lost all the same. Name an installed
+        // static-weight family instead. A family the user chose in Settings is used as-is, like the cases above.
+        if cx.global::<Settings>().font.is_none() {
+            // families that ship a real bold face on the desktops that have them; the variable-only Ubuntu,
+            // Cantarell and Adwaita Sans are deliberately absent
+            const STATIC_WEIGHT_FAMILIES: &[&str] = &[
+                "Segoe UI Variable Text",
+                "Segoe UI",
+                "DejaVu Sans",
+                "Noto Sans",
+                "Liberation Sans",
+                "Arial",
+            ];
+            let installed = cx.text_system().all_font_names();
+            let has = |family: &str| installed.iter().any(|name| name.as_str() == family);
+            let current = Theme::global(cx).font_family.clone();
+            if !STATIC_WEIGHT_FAMILIES.contains(&current.as_ref()) || !has(current.as_ref()) {
+                if let Some(candidate) = STATIC_WEIGHT_FAMILIES.iter().find(|family| has(family)) {
+                    Theme::update(cx, |t| t.font_family = (*candidate).into());
+                }
+            }
+        }
     }
 }
 

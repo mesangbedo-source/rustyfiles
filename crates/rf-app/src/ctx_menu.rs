@@ -2671,6 +2671,8 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, it
 /// submenu the shell fills when it opens, at the end of that work, which is what left it on
 /// "Loading…" (issue 2115).
 fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: Vec<rf_win::openwith::App>, items: Vec<PathBuf>, cx: &mut App) -> Pending {
+    // (for the "set as default" row at the end: the match below moves both)
+    let (ext_end, items_end) = (ext.clone(), items.clone());
     let mut rows: Vec<Item> = own
         .into_iter()
         .map(|(program, picture)| {
@@ -2700,6 +2702,15 @@ fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: V
         None => {}
     }
     rows.push(Item::action(t!("Başka bir uygulama seç"), icon(L::LayoutGrid), act(me, |v, _, _| v.open_with())));
+    // choose the type's default application (writes mimeapps.list, as the desktop's settings do) and open with it
+    if let Some(ext) = ext_end {
+        rows.push(Item::action(t!("Varsayılan uygulamayı ayarla…"), icon(L::Pin), move |_, _| {
+            let (ext, items) = (ext.clone(), items_end.clone());
+            rf_win::sta::run(move |_| {
+                rf_win::openwith::choose_default_and_open(&ext, &items);
+            });
+        }));
+    }
     Pending::Ready(Rc::new(rows))
 }
 

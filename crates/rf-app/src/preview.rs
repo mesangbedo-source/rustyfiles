@@ -107,6 +107,12 @@ pub struct Preview {
     /// Their diff, shown in place of one file's preview once "Karşılaştır" is pressed. It is never made unasked: two files that
     /// have nothing to do with each other would fill the pane with red and green. It goes when the selection changes.
     diff: Option<((PathBuf, PathBuf), Entity<crate::look::viewers::compare::CompareView>)>,
+    /// A PDF target as a scrolling, zoomable sheet of all its pages (PanePdf), opened off the UI thread.
+    pdf: Option<(PathBuf, Entity<PanePdf>)>,
+    _pdf_task: Option<Task<()>>,
+    /// The file details behind the "(?)" button of the pane's title row: hidden until asked for,
+    /// so the whole pane is the document (the user's ask: the pane is for inspecting, not for facts).
+    show_info: bool,
 }
 
 /// How long the previous thumbnail may stand in for one that is still loading.
@@ -178,6 +184,316 @@ fn is_playable_entry(path: &Path, e: &Entry, ts_video: Option<&(PathBuf, bool)>)
         && rf_win::preview_host::is_playable(path)
 }
 
+
+// ---------------------------------------------------------------------------
+// A PDF in the pane: the whole document as one long scrolling sheet, as a document viewer shows
+// it. The wheel scrolls, Ctrl+wheel zooms (re-rendering the pages at the new width), a double
+// click resets the zoom. Pages render on the same PDFium worker DirectLook uses
+// (`look::viewers::pdf`), only the ones near the view, at the pane's width times the zoom.
+// ---------------------------------------------------------------------------
+
+/// Zoom steps of the pane's PDF sheet: a notch is 10 % (a smooth wheel's fractions add up to it).
+mod pane_zoom {
+    pub const MIN: f32 = 0.4;
+    pub const MAX: f32 = 4.0;
+    const FACTOR: f32 = 1.1;
+
+    pub fn step(zoom: f32, notches: f32) -> f32 {
+        let next = zoom * FACTOR.powf(notches);
+        // snapping to the page's own width on the way past it, as the image viewer does
+        let (lo, hi) = if notches > 0.0 { (zoom, next) } else { (next, zoom) };
+        if 1.0 > lo + 1e-6 && 1.0 < hi - 1e-6 {
+            return 1.0;
+        }
+        next.clamp(MIN, MAX)
+    }
+}
+
+pub struct PanePdf {
+    /// Page sizes in DIPs (the first page's size assumed until the worker reports the real ones).
+    sizes: Vec<(f32, f32)>,
+    error: Option<String>,
+    /// 1.0 = the page as wide as the pane; the wheel with Ctrl grows and shrinks it.
+    zoom: f32,
+    /// Scroll offset of the sheet (negative: moved up and left), as the image viewer pans.
+    offset: (f32, f32),
+    drag: Option<((f32, f32), (f32, f32))>,
+    /// The box the sheet shows in, measured while painting.
+    bounds: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    images: std::collections::HashMap<u32, (u32, std::sync::Arc<RenderImage>)>,
+    pending: std::collections::HashSet<(u32, u32)>,
+    req: std::sync::mpsc::Sender<(u32, u32)>,
+    _task: Option<Task<()>>,
+}
+
+/// The pane's sheet metrics: padding around the pages and the gap between them.
+const SHEET_PAD: f32 = 10.0;
+const SHEET_GAP: f32 = 8.0;
+
+impl PanePdf {
+    pub fn new(opened: crate::look::viewers::pdf::Opened, cx: &mut Context<Self>) -> Self {
+        use crate::look::viewers::pdf::Out;
+        let crate::look::viewers::pdf::Opened { result, req, mut out } = opened;
+        let (sizes, error) = match result {
+            Ok(s) if !s.is_empty() => (s, None),
+            Ok(_) => (Vec::new(), Some(t!("Bu PDF'te sayfa yok.").to_string())),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let task = cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(o) = out.next().await {
+                let (page, width, img) = match o {
+                    Out::Page { page, width, img } => (page, width, img),
+                    Out::Sizes { from, sizes } => {
+                        if this
+                            .update(cx, |v: &mut PanePdf, cx| {
+                                let mut changed = false;
+                                for (k, s) in sizes.iter().enumerate() {
+                                    if let Some(old) = v.sizes.get_mut(from + k) {
+                                        if *old != *s {
+                                            *old = *s;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Some(ri) = crate::look::viewers::pdf::render_image(img) else { continue };
+                let ok = this.update(cx, |v: &mut PanePdf, cx| {
+                    v.pending.remove(&(page, width));
+                    if let Some((_, old)) = v.images.insert(page, (width, ri)) {
+                        cx.drop_image(old, None);
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            sizes,
+            error,
+            zoom: 1.0,
+            offset: (0.0, 0.0),
+            drag: None,
+            bounds: Default::default(),
+            images: Default::default(),
+            pending: Default::default(),
+            req,
+            _task: Some(task),
+        }
+    }
+
+    /// The width a page shows at, for the measured viewport width `vw` and the zoom: the sheet's
+    /// width minus its padding, times the zoom.
+    fn page_width(&self, vw: f32) -> f32 {
+        ((vw - 2.0 * SHEET_PAD).max(60.0)) * self.zoom
+    }
+
+    /// Every page's display box (width, height) at the width `w`.
+    fn layout(&self, w: f32) -> Vec<(f32, f32)> {
+        self.sizes.iter().map(|&(pw, ph)| (w, w * ph / pw.max(1.0))).collect()
+    }
+
+    /// The sheet's full height at width `w` (pages, gaps and padding).
+    fn content_height(&self, w: f32) -> f32 {
+        let boxes = self.layout(w);
+        let pages: f32 = boxes.iter().map(|&(_, h)| h).sum();
+        pages + SHEET_GAP * boxes.len().saturating_sub(1) as f32 + 2.0 * SHEET_PAD
+    }
+
+    /// Offsets kept sane: a sheet narrower or shorter than the view centers, a bigger one never
+    /// shows past its edges.
+    fn clamped(&self, offset: (f32, f32), vw: f32, vh: f32) -> (f32, f32) {
+        let w = self.page_width(vw);
+        let h = self.content_height(w);
+        let axis = |o: f32, s: f32, a: f32| if s <= a { (a - s) / 2.0 } else { o.clamp(a - s, 0.0) };
+        (axis(offset.0, w, vw), axis(offset.1, h, vh))
+    }
+
+    /// Asks the worker for the pages in view (and just around it) at the current width step.
+    fn request_visible(&mut self, vw: f32, vh: f32) {
+        use crate::look::viewers::pdf::WIDTH_STEP;
+        let w = self.page_width(vw);
+        let rw = ((w / WIDTH_STEP).ceil() * WIDTH_STEP).max(WIDTH_STEP) as u32;
+        let boxes = self.layout(w);
+        let mut top = self.offset.1 + SHEET_PAD;
+        for (i, &(_, h)) in boxes.iter().enumerate() {
+            let bottom = top + h;
+            let near = bottom > -vh && top < 2.0 * vh; // the view plus one screen up and down
+            if near && !self.images.get(&(i as u32)).is_some_and(|(iw, _)| *iw == rw) && !self.pending.contains(&(i as u32, rw)) {
+                self.pending.insert((i as u32, rw));
+                let _ = self.req.send((i as u32, rw));
+            }
+            top = bottom + SHEET_GAP;
+        }
+        // pages far out of view or rendered at another zoom leave memory
+        let keep: std::collections::HashSet<u32> = {
+            let mut top = self.offset.1 + SHEET_PAD;
+            let mut v = std::collections::HashSet::new();
+            for (i, &(_, h)) in boxes.iter().enumerate() {
+                let bottom = top + h;
+                if bottom > -2.0 * vh && top < 3.0 * vh {
+                    v.insert(i as u32);
+                }
+                top = bottom + SHEET_GAP;
+            }
+            v
+        };
+        let far: Vec<u32> = self.images.keys().copied().filter(|p| !keep.contains(p) || self.images.get(p).is_some_and(|(iw, _)| *iw != rw)).collect();
+        self.images.retain(|p, _| !far.contains(p));
+    }
+}
+
+impl Render for PanePdf {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::theme::Palette::for_window(window);
+        if let Some(e) = &self.error {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .text_sm()
+                .text_color(p.text_secondary)
+                .child(crate::i18n::td(e))
+                .into_any_element();
+        }
+        let (vw, vh) = self.bounds.get();
+        if vw > 4.0 && vh > 4.0 {
+            self.offset = self.clamped(self.offset, vw, vh);
+            self.request_visible(vw, vh);
+        }
+        let w = self.page_width(vw.max(1.0));
+        let rw = ((w / crate::look::viewers::pdf::WIDTH_STEP).ceil() * crate::look::viewers::pdf::WIDTH_STEP).max(crate::look::viewers::pdf::WIDTH_STEP) as u32;
+        let boxes = self.layout(w);
+        let (ox, oy) = self.offset;
+        let zoom_now = self.zoom;
+
+        // the sheet: a column of white pages, moved by hand (wheel / drag)
+        let mut sheet = v_flex().w(px(w)).gap(px(SHEET_GAP));
+        for (i, &(bw, bh)) in boxes.iter().enumerate() {
+            let img_el = match self.images.get(&(i as u32)).filter(|(iw, _)| *iw == rw) {
+                Some((_, ri)) => gpui_kit::img(ri.clone()).size_full().into_any_element(),
+                // an unrendered page is its white sheet already: it appears filled when the worker answers
+                None => div().size_full().into_any_element(),
+            };
+            sheet = sheet.child(div().w(px(bw)).h(px(bh)).flex_shrink_0().bg(gpui_kit::white()).rounded(px(2.)).overflow_hidden().child(img_el));
+        }
+
+        let me = cx.entity().downgrade();
+        let mut root = div()
+            .id("pane-pdf")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(p.content_bg)
+            .child(
+                canvas(
+                    move |b, _, cx| {
+                        let size = (f32::from(b.size.width), f32::from(b.size.height));
+                        let _ = me.update(cx, |v: &mut PanePdf, cx| {
+                            if v.bounds.get() != size {
+                                v.bounds.set(size);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(div().absolute().left(px(ox)).top(px(oy + SHEET_PAD)).child(sheet))
+            .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                    ScrollDelta::Lines(l) => l.y * 28.0,
+                };
+                if dy == 0.0 {
+                    return;
+                }
+                cx.stop_propagation();
+                let (vw, vh) = v.bounds.get();
+                if vw <= 0.0 {
+                    return;
+                }
+                if ev.modifiers.control {
+                    // Ctrl+wheel: zoom, the point under the cursor staying where it is (a notch is
+                    // 10 %, a smooth wheel's fractions adding up to it, as the image viewer zooms)
+                    let notches = match ev.delta {
+                        ScrollDelta::Pixels(p) => f32::from(p.y) / 100.0,
+                        ScrollDelta::Lines(l) => l.y / 3.0,
+                    };
+                    let nz = pane_zoom::step(v.zoom, notches);
+                    if (nz - v.zoom).abs() < 1e-6 {
+                        return;
+                    }
+                    // anchored at the view's centre (the event's position is the window's, not the
+                    // sheet's box; the centre is what a document viewer zooms around anyway)
+                    let center = (vw / 2.0, vh / 2.0);
+                    v.offset = crate::look::viewers::zoom::zoom_offset(v.offset, center, v.zoom, nz);
+                    v.zoom = nz;
+                } else {
+                    // the wheel scrolls the sheet (wheel up, a positive delta, back towards the
+                    // first page), fast enough to feel like a document
+                    v.offset.1 += dy * 1.5;
+                }
+                v.offset = v.clamped(v.offset, vw, vh);
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                if ev.click_count == 2 {
+                    v.zoom = 1.0;
+                    cx.notify();
+                    return;
+                }
+                v.drag = Some(((f32::from(ev.position.x), f32::from(ev.position.y)), v.offset));
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| v.drag = None))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                let Some((start, from)) = v.drag else { return };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    v.drag = None;
+                    return;
+                }
+                v.offset = (from.0 + f32::from(ev.position.x) - start.0, from.1 + f32::from(ev.position.y) - start.1);
+                let (vw, vh) = v.bounds.get();
+                v.offset = v.clamped(v.offset, vw, vh);
+                cx.notify();
+            }));
+
+        // the zoom as a small fading label, as the image viewer shows it
+        if (zoom_now - 1.0).abs() > 0.01 {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .right_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.tile_bg)
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(format!("{:.0}%", zoom_now * 100.0)),
+            );
+        }
+        root.into_any_element()
+    }
+}
+
 fn is_text_like(e: &Entry) -> bool {
     matches!(icons::category(e), Category::Code | Category::Text)
         || is_table(e)
@@ -191,7 +507,7 @@ fn is_table(e: &Entry) -> bool {
 
 /// The head of a CSV / TSV as a small table: the first row as the header, long cells cut, the columns as wide as their text (to a
 /// limit), the whole sideways-scrollable. DirectLook's own parser and separator guess (comma, semicolon, tab, bar).
-fn table_preview(id: &'static str, text: &str, ext: &str, p: &Palette) -> AnyElement {
+fn table_preview(id: &'static str, text: &str, ext: &str, p: &Palette, window: &mut Window) -> AnyElement {
     use crate::look::viewers::csv::{detect, parse};
     const ROWS: usize = 60;
     const COLS: usize = 12;
@@ -210,10 +526,11 @@ fn table_preview(id: &'static str, text: &str, ext: &str, p: &Palette) -> AnyEle
             chars as f32 * 7.0 + 16.0
         })
         .collect();
-    let mut table = v_flex();
+    let total: f32 = widths.iter().sum::<f32>() + 2.;
+    let mut table = v_flex().w(px(total)).min_w_full().flex_shrink_0();
     for (ri, row) in rows.iter().enumerate() {
         let head = ri == 0;
-        let mut line = h_flex()
+        let mut line = h_flex().w_full()
             .when(head, |d| d.border_b_1().border_color(p.border).font_weight(FontWeight::SEMIBOLD).text_color(p.text))
             .when(!head, |d| d.text_color(p.text_secondary))
             .when(!head && ri % 2 == 0, |d| d.bg(p.hover));
@@ -223,7 +540,44 @@ fn table_preview(id: &'static str, text: &str, ext: &str, p: &Palette) -> AnyEle
         }
         table = table.child(line);
     }
-    div().id(id).w_full().overflow_x_scroll().child(table).into_any_element()
+    // the same sideways-drag strip as the Markdown tables: the handle is kept per table in the element state,
+    // so the strip under the sheet knows where the sheet stands and can drag it
+    let table_id = ElementId::NamedInteger(id.into(), text.as_ptr() as usize as u64);
+    let handle = window.with_global_id(table_id.clone(), |global_id, window| {
+        window.with_element_state(global_id, |state: Option<ScrollHandle>, _window| {
+            let handle = state.unwrap_or_default();
+            (handle.clone(), handle)
+        })
+    });
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .child(
+            div()
+                .id(table_id)
+                .w_full()
+                .track_scroll(&handle)
+                .overflow_x_scroll()
+                // the wheel stays on its own axis: a plain wheel keeps scrolling the pane past the
+                // table, Shift+wheel scrolls the sheet sideways (the toolkit's cross-axis remap
+                // would hijack a vertical wheel into sideways motion and the sheet would slide diagonally)
+                .map(|mut d| {
+                    d.style().restrict_scroll_to_axis = Some(true);
+                    d
+                })
+                // this platform's wheel never swaps the axis for shift, so the sheet does it itself
+                .on_scroll(crate::look::viewers::rtl_markdown::shift_wheel_sideways(handle.clone()))
+                .child(table),
+        )
+        .child(
+            div()
+                .id(ElementId::NamedInteger(id.into(), text.as_ptr() as usize as u64 + 1))
+                .w_full()
+                .h(base::Scrollbar::width())
+                .child(base::Scrollbar::horizontal(&handle).mode(base::ScrollbarMode::Always)),
+        )
+        .into_any_element()
 }
 
 impl Preview {
@@ -263,6 +617,9 @@ impl Preview {
             ts_video: None,
             pair: None,
             diff: None,
+            pdf: None,
+            _pdf_task: None,
+            show_info: false,
         }
     }
 
@@ -356,14 +713,20 @@ impl Preview {
                 .id("ql-text")
                 .size_full()
                 .overflow_y_scroll()
+                // the wheel stays on its own axis (see the table strips): a table inside must not
+                // hijack the vertical wheel, and Shift+wheel sideways input must not slide this pane
+                .map(|mut d| {
+                    d.style().restrict_scroll_to_axis = Some(true);
+                    d
+                })
                 .p_4()
                 .rounded(theme::RADIUS_SM)
                 .bg(p.content_bg)
                 .text_sm()
                 // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
-                .when(is_table(&e), |d| d.child(table_preview("ql-table", &text, &e.ext, &p)))
-                .when(!is_markdown(&e) && !is_table(&e), |d| d.font_family("Cascadia Mono").child(crate::look::viewers::rtl_markdown::plain_text(&text, window, cx)))
-                .when(is_markdown(&e), |d| d.child(gpui_kit::component::text::TextView::markdown("ql-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions())))
+                .when(is_table(&e), |d| d.child(table_preview("ql-table", &text, &e.ext, &p, window)))
+                .when(!is_markdown(&e) && !is_table(&e) && !is_document_like(&e), |d| d.font_family("Cascadia Mono").child(crate::look::viewers::rtl_markdown::plain_text(&text, window, cx)))
+                .when(is_markdown(&e) || is_document_like(&e), |d| d.child(gpui_kit::component::text::TextView::markdown("ql-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions())))
                 .into_any_element()
         } else {
             self.hide_host();
@@ -943,6 +1306,9 @@ impl Preview {
         self.stop_player();
         self._autoplay_task = None;
         self._task = None;
+        // (dropping the view closes its request channel: the PDF worker ends)
+        self.pdf = None;
+        self._pdf_task = None;
         self.ts_video = None;
         self.media = None;
         self._media_task = None;
@@ -1075,10 +1441,63 @@ impl Preview {
                         cx.notify();
                     });
                 }));
+            } else if !e.is_dir() && e.size > 0 && !e.is_cloud_placeholder() && !in_archive && is_document_like(e) {
+                // an Office / OpenDocument file, RTF: the document reader turns it into Markdown,
+                // shown in the text box (scrollable, as a document) instead of a bare icon
+                let path = path.clone();
+                let p2 = path.clone();
+                let read = cx.background_spawn(async move {
+                    let mut head = [0u8; 16];
+                    let n = std::fs::File::open(&p2).ok().and_then(|mut f| use_read(&mut f, &mut head).ok()).unwrap_or(0);
+                    let kind = rf_win::docs::kind_of(&p2.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default(), &head[..n.max(4).min(16)])?;
+                    let doc = rf_win::docs::read(&p2, kind, &|s| crate::i18n::t(s).to_string()).ok()?;
+                    match doc {
+                        rf_win::docs::Doc::Markdown(md) => Some(md),
+                        rf_win::docs::Doc::Html(html) => Some(crate::look::viewers::markdown::html_page_as_text(&html)),
+                    }
+                });
+                self._task = Some(cx.spawn(async move |this, cx| {
+                    let text = read.await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.text = text.map(|t| (path, t.into()));
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        // a PDF target: the scrolling sheet of pages, its file opened off the UI thread (a slow
+        // share would otherwise hold the pane)
+        if let Some((path, e)) = &self.target {
+            if !e.is_dir() && e.ext.eq_ignore_ascii_case("pdf") && !in_archive {
+                let path = path.clone();
+                let p2 = path.clone();
+                self._pdf_task = Some(cx.spawn(async move |this, cx| {
+                    let opened = cx.background_spawn(async move { crate::look::viewers::pdf::open_pdf(p2, std::time::Duration::from_secs(30)) }).await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.target.as_ref().is_some_and(|(tp, _)| *tp == path) {
+                            v.pdf = Some((path.clone(), cx.new(|cx| PanePdf::new(opened, cx))));
+                            cx.notify();
+                        }
+                    });
+                }));
             }
         }
         cx.notify();
     }
+}
+
+fn use_read(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    f.read(buf)
+}
+
+/// Office / OpenDocument documents and RTF, the kinds the document reader (`rf_win::docs`) turns
+/// into formatted text: worth reading for the pane. (HTML stays a text file here.)
+fn is_document_like(e: &Entry) -> bool {
+    matches!(
+        &*e.ext,
+        "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "xltx" | "pptx" | "pptm" | "ppsx" | "potx" | "odt" | "ods" | "odp" | "ott" | "rtf"
+    )
 }
 
 impl Preview {
@@ -1317,7 +1736,13 @@ impl Preview {
     /// The pane as it is for one item (what `render` shows under the bar of a pair).
     fn render_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::for_window(window);
-        let mut col = v_flex().id("preview").size_full().p_3().gap_3().overflow_y_scroll().track_scroll(&self.scroll);
+        let mut col = v_flex().id("preview").size_full().p_3().gap_3().overflow_y_scroll().track_scroll(&self.scroll)
+            // the wheel stays on its own axis (see the table strips): Shift+wheel sideways input must not
+            // slide the pane down, and a plain wheel must not be remapped into sideways motion by a table inside
+            .map(|mut d| {
+                d.style().restrict_scroll_to_axis = Some(true);
+                d
+            });
         let Some((path, e)) = self.target.clone() else {
             self.hide_host();
             return col
@@ -1341,12 +1766,14 @@ impl Preview {
         let video = matches!(cat, Category::Video);
         self.maybe_autoplay(&path, cat, playable, real.as_ref(), window, cx);
         let video_on = playable && video && !self.occluded && self.player.as_ref().is_some_and(|pl| pl.path == path && pl.started);
-        // Without the file details under it the picture takes the pane's whole height, as Explorer's preview pane does (asked on the
-        // rustyfiles Discord: "full half of the screen view would make it work like Windows"); a text or an archive's list below
-        // keeps the fixed sizes.
-        let fill = !cx.global::<crate::settings::Settings>().preview_details
+        // The file details sit behind the title row's "(?)" button: until it is pressed the whole pane is the document
+        // (the user's ask: the pane is for inspecting, not for facts). Without them the picture takes the pane's whole
+        // height, as Explorer's preview pane does; a text or an archive's list below keeps the fixed sizes.
+        let details_on = cx.global::<crate::settings::Settings>().preview_details && self.show_info;
+        let fill = !details_on
             && !self.text.as_ref().is_some_and(|(tp, _)| *tp == path)
             && !self.extra.as_ref().is_some_and(|(xp, _)| *xp == path);
+        let pdf_view = self.pdf.as_ref().filter(|(pp, _)| **pp == path).map(|(_, v)| v.clone());
         let visual_box: AnyElement = if video_on {
             // our player draws the video here (its own window, kept over this box)
             let me = cx.entity().downgrade();
@@ -1386,6 +1813,17 @@ impl Preview {
                     .size_full(),
                 )
                 .into_any_element()
+        } else if let Some(view) = pdf_view {
+            self.hide_host();
+            // a PDF: the whole document as one scrolling sheet (the wheel scrolls, Ctrl+wheel zooms,
+            // a double click resets), never the first page's frozen picture
+            div()
+                .w_full()
+                .map(|d| if fill { d.flex_1().min_h(px(232.)) } else { d.h(px(420.)) })
+                .rounded(theme::RADIUS)
+                .overflow_hidden()
+                .child(view)
+                .into_any_element()
         } else {
             self.hide_host();
             // as many pixels as the pane shows (issue 805: a fixed 384 px picture was blown up in a wide pane or on a 150 % screen)
@@ -1421,15 +1859,42 @@ impl Preview {
                 .into_any_element()
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
-        let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
+        let text_only = !playable && (!icons::has_thumbnail(&e) || is_document_like(&e)) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
         col = col
             .when(!text_only, |c| c.child(visual_box))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(crate::rtl::display_text(&e.name)),
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(crate::rtl::display_text(&e.name)),
+                    )
+                    .child(
+                        div()
+                            .id("pv-info")
+                            .flex_shrink_0()
+                            .p_1()
+                            .rounded(theme::RADIUS_SM)
+                            .cursor_pointer()
+                            .text_color(if self.show_info { p.accent } else { p.text_tertiary })
+                            .hover(|s| s.bg(p.hover))
+                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Dosya bilgileri")).build(w, cx))
+                            .child(Icon::new(L::Info).size(px(15.)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_info = !this.show_info;
+                                cx.notify();
+                            })),
+                    ),
             );
 
         if let Some((tp, text)) = &self.text {
@@ -1439,8 +1904,14 @@ impl Preview {
                     div()
                         .id("preview-text")
                         .w_full()
-                        .max_h(px(if text_only { 640. } else { 360. }))
+                        .map(|d| if details_on { d.max_h(px(if text_only { 640. } else { 360. })) } else { d.flex_1().min_h(px(200.)) })
                         .overflow_y_scroll()
+                        // the wheel stays on its own axis (see the table strips): a table inside must not
+                        // hijack the vertical wheel, and Shift+wheel sideways input must not slide this pane
+                        .map(|mut d| {
+                            d.style().restrict_scroll_to_axis = Some(true);
+                            d
+                        })
                         .p_2()
                         .rounded(theme::RADIUS_SM)
                         .bg(p.tile_bg)
@@ -1448,9 +1919,9 @@ impl Preview {
                         .border_color(p.border)
                         .text_xs()
                         // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
-                        .when(is_table(&e), |d| d.p_0().child(table_preview("pv-table", text, &e.ext, &p)))
-                        .when(!md && !is_table(&e), |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(crate::look::viewers::rtl_markdown::plain_text(text, window, cx)))
-                        .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions()))),
+                        .when(is_table(&e), |d| d.p_0().child(table_preview("pv-table", text, &e.ext, &p, window)))
+                        .when(!md && !is_table(&e) && !is_document_like(&e), |d| d.font_family("Cascadia Mono").text_color(p.text_secondary).child(crate::look::viewers::rtl_markdown::plain_text(text, window, cx)))
+                        .when(md || is_document_like(&e), |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions()))),
                 );
             }
         }
@@ -1503,8 +1974,8 @@ impl Preview {
                     .into_any_element(),
             )
         };
-        // (the details can be switched off: Settings, "File details in the preview")
-        if !cx.global::<crate::settings::Settings>().preview_details {
+        // (the details open with the title row's "(?)" button; Settings' "File details in the preview" still turns them off entirely)
+        if !details_on {
             return self.with_scrollbar(col.into_any_element());
         }
         self.with_scrollbar(col.child(div().w_full().h(px(1.)).bg(p.divider)).child(props).children(hash_section).into_any_element())

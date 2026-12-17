@@ -13,15 +13,20 @@ pub fn set_frame_dark(_dark: Option<bool>) {}
 
 pub mod dnd_hint {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     pub const NONE: u32 = 0;
     pub const COPY: u32 = 1;
     pub const MOVE: u32 = 2;
     pub const LINK: u32 = 4;
 
-    pub fn set(_effect: u32) {}
+    static ALLOWED: AtomicU32 = AtomicU32::new(COPY | MOVE | LINK);
+
+    pub fn set(effect: u32) {
+        ALLOWED.store(if effect == 0 { COPY | MOVE | LINK } else { effect }, Ordering::Relaxed);
+    }
     pub fn allowed() -> u32 {
-        0
+        ALLOWED.load(Ordering::Relaxed)
     }
     pub fn right_button() -> bool {
         false
